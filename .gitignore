@@ -1,0 +1,40 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# Downloaded data, checkpoints, and generated outputs
+NSD_fsLR/
+Datasets/
+pretrained_weights/*
+EXP/
+wandb/
+logs/
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.zip
+!pretrained_weights/coco_tokens_avg_proj.pth
+
+# Local tooling and operating-system files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+.env
+.env.*
+!.env.example
+slurm-*.out
+slurm-*.err

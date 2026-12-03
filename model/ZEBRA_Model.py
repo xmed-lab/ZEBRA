@@ -53,8 +53,6 @@ class TextDecoder(nn.Module):
 class BlurryReconDecoder(nn.Module):
     def __init__(self, vision_dim=1664):
         super(BlurryReconDecoder, self).__init__()
-        '''Blurry Recon'''
-
         self.maps_projector = nn.Sequential(
             nn.Conv2d(vision_dim, 512, 1, bias=False),
             nn.GroupNorm(1, 512),
@@ -103,12 +101,13 @@ class BlurryReconDecoder(nn.Module):
 
 class GradReverse(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x):
+    def forward(ctx, x, lambd=1.0):
+        ctx.lambd = float(lambd)
         return x.view_as(x)
 
     @staticmethod
     def backward(ctx, grad_output):
-        return -grad_output
+        return -ctx.lambd * grad_output, None
 
 
 
@@ -123,8 +122,8 @@ class SubjDiscriminator(nn.Module):
             nn.ReLU(),
             nn.Linear(feature_dim, domain_classes),
         )
-    def forward(self, x):
-        y = self.class_classifier(GradReverse.apply(x))
+    def forward(self, x, grl_lambda=1.0):
+        y = self.class_classifier(GradReverse.apply(x, grl_lambda))
         return y
 
 
@@ -133,11 +132,11 @@ class ImageDiscriminator(nn.Module):
         super().__init__()
         self.attn_proj = nn.Linear(embed_dim, 1)
         self.classifier = nn.Linear(embed_dim, num_classes)
-    def forward(self, x):  # x: [B, N, C]
-        attn_weights = self.attn_proj(GradReverse.apply(x))
-        attn_weights = torch.softmax(attn_weights, dim=1)
+    def forward(self, x, grl_lambda=1.0):  # x: [B, N, C]
+        attn_weights = self.attn_proj(GradReverse.apply(x, grl_lambda))    # [B, N, 1]
+        attn_weights = torch.softmax(attn_weights, dim=1)  # softmax over patches (dim=1)
         x_weighted = (attn_weights * x).sum(dim=1)
-        logits = self.classifier(x_weighted)
+        logits = self.classifier(x_weighted)            # [B, num_classes]
         return logits
 
 
@@ -163,11 +162,11 @@ class ImageClassifier(nn.Module):
         super().__init__()
         self.attn_proj = nn.Linear(embed_dim, 1)
         self.classifier = nn.Linear(embed_dim, num_classes)
-    def forward(self, x):
-        attn_weights = self.attn_proj(x)
-        attn_weights = torch.softmax(attn_weights, dim=1)
+    def forward(self, x):  # x: [B, N, C]
+        attn_weights = self.attn_proj(x)                # [B, N, 1]
+        attn_weights = torch.softmax(attn_weights, dim=1)  # softmax over patches (dim=1)
         x_weighted = (attn_weights * x).sum(dim=1)
-        logits = self.classifier(x_weighted)
+        logits = self.classifier(x_weighted)            # [B, num_classes]
         return logits
 
 
@@ -204,13 +203,33 @@ class Config(object):
 
 
 def load_fmri_backbone():
-    ckpt_encoder = './pretrained_weights/fMRI2fMRI_UKB/checkpoint_120000.pth'
-    cfg_file = './pretrained_weights/fMRI2fMRI_UKB/fMRI_AutoEncoder.yaml'
+    # Allow an explicit override while defaulting to the repository layout.
+    candidate_dirs = []
+    configured_dir = os.getenv('FMRI_CKPT_DIR')
+    if configured_dir:
+        candidate_dirs.append(configured_dir)
+    candidate_dirs.append(
+        './pretrained_weights/fMRI2fMRI_UKB'
+    )
+    encoder_dir = next(
+        (
+            path for path in candidate_dirs
+            if os.path.isfile(os.path.join(path, 'checkpoint_120000.pth'))
+            and os.path.isfile(os.path.join(path, 'fMRI_AutoEncoder.yaml'))
+        ),
+        None,
+    )
+    if encoder_dir is None:
+        expected = '\n'.join(os.path.join(path, '<encoder files>') for path in candidate_dirs)
+        raise FileNotFoundError(
+            'Could not find the pre-v4.54 fMRI encoder files. Checked:\n' + expected +
+            '\nSet FMRI_CKPT_DIR to the directory containing checkpoint_120000.pth '
+            'and fMRI_AutoEncoder.yaml if the local path differs.'
+        )
+    ckpt_encoder = os.path.join(encoder_dir, 'checkpoint_120000.pth')
+    cfg_file = os.path.join(encoder_dir, 'fMRI_AutoEncoder.yaml')
     config = Config(cfg_file)
-
     fmri_backbone = fMRI_Autoencoder(config)
-
-    # load without module
     pretrain_metafile = torch.load(ckpt_encoder, map_location='cpu')
     model_keys = set(fmri_backbone.state_dict().keys())
     load_keys = set(pretrain_metafile['model'].keys())
@@ -242,7 +261,7 @@ class SemanticBottleneck(nn.Module):
             nn.Linear(hidden_dim, seq_dim)
         )
 
-        # Channel projection: map 1024 → 1664
+        # Project feature channels from 1024 to 1664.
         self.project = nn.Sequential(
             nn.LayerNorm(in_dim),
             nn.Linear(in_dim, out_dim)
@@ -268,7 +287,6 @@ class ChannelWiseAttention(nn.Module):
 
         self.num_heads = num_heads
         self.head_dim = in_dim // num_heads
-        # self.norm = nn.LayerNorm(in_dim)
         self.out_proj = nn.Linear(in_dim, in_dim)
 
 
@@ -284,7 +302,6 @@ class ChannelWiseAttention(nn.Module):
         scores = (Q.transpose(-2, -1) @ K) / (self.head_dim ** 0.5)  # [B, H, N, N]
 
 
-        # print(f"\033[92m {scores.shape} \033[0m")
         attn = torch.softmax(scores, dim=-1)  # [B, H, N, N]
 
         # Apply attention to the values
@@ -301,7 +318,7 @@ class SparseAwareVisionProjector(nn.Module):
     def __init__(self, in_dim=1024, out_dim=1664, patch_num=256):
         super().__init__()
         self.bottleneck = SemanticBottleneck(in_dim, out_dim)
-        self.broadcaster = ChannelWiseAttention(in_dim=out_dim, num_heads=1)  # 使用 Channel-wise attention
+        self.broadcaster = ChannelWiseAttention(in_dim=out_dim, num_heads=1)
 
     def forward(self, x):  # x: [B, 256, 1024]
         bottleneck = self.bottleneck(x)  # [B, 1, bottleneck_dim]
@@ -312,8 +329,59 @@ class ZEBRA(nn.Module):
     def __init__(self):
         super(ZEBRA, self).__init__()
 
-    def forward(self, x):
-        return x
+    def forward(self, fmri, mode='pretrain', clip_vision_target=None,
+                grl_lambda=1.0):
+        """Route every training branch through the outer module for DDP."""
+        if mode == 'pretrain':
+            outputs = self.backbone(
+                fmri,
+                pretrain=True,
+                grl_lambda=grl_lambda,
+            )
+            (
+                fmri_recon,
+                clip_embed_all,
+                clip_embed_i,
+                brain_embed,
+                brain_embed_i,
+                brain_embed_s,
+                pred_subj_cls,
+                pred_subj_dis,
+            ) = outputs
+            return {
+                'fmri_recon': fmri_recon,
+                'clip_embed_all': clip_embed_all,
+                'clip_embed_i': clip_embed_i,
+                'brain_embed': brain_embed,
+                'brain_embed_i': brain_embed_i,
+                'brain_embed_s': brain_embed_s,
+                'pred_subj_cls': pred_subj_cls,
+                'pred_subj_dis': pred_subj_dis,
+            }
+
+        if mode == 'prior':
+            clip_embed, clip_embed_s, pred_image_cls, pred_image_dis = self.backbone(fmri)
+            loss_prior, prior_out = self.diffusion_prior(
+                text_embed=clip_embed_s,
+                image_embed=clip_vision_target,
+            )
+            pred_image_cls_all = self.backbone.image_classifier(clip_embed)
+            clip_text_embeds = self.clipproj(clip_embed)
+            image_enc_pred, transformer_feats = self.blurry_recon_decoder(prior_out)
+            return {
+                'clip_embed': clip_embed,
+                'clip_embed_s': clip_embed_s,
+                'pred_image_cls': pred_image_cls,
+                'pred_image_dis': pred_image_dis,
+                'pred_image_cls_all': pred_image_cls_all,
+                'loss_prior': loss_prior,
+                'prior_out': prior_out,
+                'clip_text_embeds': clip_text_embeds,
+                'image_enc_pred': image_enc_pred,
+                'transformer_feats': transformer_feats,
+            }
+
+        raise ValueError(f'Unknown ZEBRA forward mode: {mode}')
 
 
 
@@ -348,29 +416,45 @@ class fMRIBackbone(nn.Module):
         # fMRI recon
         self.decoder = MaskDecoder(transformer_dim=dim)
 
-    def forward(self, fmri, pretrain=False, infer=False):
+    def forward(self, fmri, pretrain=False, infer=False, grl_lambda=1.0,
+                return_condition=False):
         # fMRI encoder
         brain_embed = self.fmri_encoder.forward_encoder(fmri)  # [B, 256, 1024]
 
+        invariant_source = brain_embed
         for layer, blk in enumerate(self.invariant_feature_blocks):
             if layer == 0:
-                brain_embed_i = blk(brain_embed)
+                brain_embed_i = blk(invariant_source)
             else:
                 brain_embed_i = blk(brain_embed_i)
         brain_embed_i = self.norm_i(brain_embed_i)
-        brain_embed_s = brain_embed - brain_embed_i  # subject-specific
+
+        invariant_residual = brain_embed_i
+        brain_embed_s = brain_embed - invariant_residual  # subject-specific
 
         if pretrain:
             clip_embed_all = self.to_clip(brain_embed)
+            clip_embed_i = self.to_clip_s(brain_embed_i)
             if not infer:
                 # Subject classification and discriminator
                 pred_subj_cls = self.subj_classifier(brain_embed_s)
-                pred_subj_dis = self.subj_discriminator(brain_embed_i)
+                pred_subj_dis = self.subj_discriminator(brain_embed_i, grl_lambda=grl_lambda)
 
                 # fMRI reconstruction
                 fmri_recon = self.decoder(brain_embed)
-                return fmri_recon, clip_embed_all, brain_embed_i, brain_embed_s, pred_subj_cls, pred_subj_dis
+                return (
+                    fmri_recon,
+                    clip_embed_all,
+                    clip_embed_i,
+                    brain_embed,
+                    brain_embed_i,
+                    brain_embed_s,
+                    pred_subj_cls,
+                    pred_subj_dis,
+                )
             else:
+                if return_condition:
+                    return clip_embed_all, clip_embed_i
                 return clip_embed_all
         else:
 
@@ -391,10 +475,13 @@ class fMRIBackbone(nn.Module):
 
 
 
-# for prior
+
+
+
+# Diffusion prior
 from dalle2_pytorch import DiffusionPrior
 from dalle2_pytorch.dalle2_pytorch import l2norm, default, exists
-from dalle2_pytorch.dalle2_pytorch import RotaryEmbedding, SinusoidalPosEmb, MLP, Rearrange, repeat, rearrange, \
+from dalle2_pytorch.dalle2_pytorch import RotaryEmbedding, SinusoidalPosEmb, MLP, \
     prob_mask_like, LayerNorm, RelPosBias, Attention, FeedForward
 
 
@@ -415,17 +502,14 @@ class BrainDiffusionPrior(DiffusionPrior):
     @torch.no_grad()
     def p_sample(self, x, t, text_cond=None, self_cond=None, clip_denoised=True, cond_scale=1.,
                  generator=None):
-        b, *_, device = *x.shape, x.device
+        b = x.shape[0]
         model_mean, _, model_log_variance, x_start = self.p_mean_variance(x=x, t=t, text_cond=text_cond,
                                                                           self_cond=self_cond,
                                                                           clip_denoised=clip_denoised,
                                                                           cond_scale=cond_scale)
-        if generator is None:
-            noise = torch.randn_like(x)
-        else:
-            noise = torch.randn_like(x)
-            # noise = torch.randn(x.size(), device=x.device, dtype=x.dtype, generator=generator)
-        # no noise when t == 0
+        # v4.54 uses the global RNG for every DDPM step, even when a
+        # generator is threaded through the caller.
+        noise = torch.randn_like(x)
         nonzero_mask = (1 - (t == 0).float()).reshape(b, *((1,) * (len(x.shape) - 1)))
         pred = model_mean + nonzero_mask * (0.5 * model_log_variance).exp() * noise
         return pred, x_start
@@ -441,8 +525,7 @@ class BrainDiffusionPrior(DiffusionPrior):
         else:
             normalized_image_embed = self.p_sample_loop_ddim(*args, **kwargs, timesteps=timesteps)
 
-        # print("PS removed all image_embed_scale instances!")
-        image_embed = normalized_image_embed  # / self.image_embed_scale
+        image_embed = normalized_image_embed
         return image_embed
 
     @torch.no_grad()
@@ -500,7 +583,10 @@ class BrainDiffusionPrior(DiffusionPrior):
 
             c1 = eta * ((1 - alpha / alpha_next) * (1 - alpha_next) / (1 - alpha)).sqrt()
             c2 = ((1 - alpha_next) - torch.square(c1)).sqrt()
-            noise = torch.randn_like(image_embed) if time_next > 0 else 0.
+            if time_next > 0:
+                noise = torch.randn_like(image_embed)
+            else:
+                noise = 0.
 
             image_embed = x_start * alpha_next.sqrt() + \
                           c1 * noise + \
@@ -567,10 +653,7 @@ class BrainDiffusionPrior(DiffusionPrior):
         else:
             target = noise
 
-        loss = nn.functional.mse_loss(pred, target)  # mse
-        # print("1", loss)
-        # loss += (1 - nn.functional.cosine_similarity(pred, target).mean())
-        # print("2", (1 - nn.functional.cosine_similarity(pred, target).mean()))
+        loss = nn.functional.mse_loss(pred, target)
         return loss, pred
 
     def forward(
@@ -599,7 +682,6 @@ class BrainDiffusionPrior(DiffusionPrior):
             else:
                 clip_voxels = self.voxel2clip(voxel)
                 text_embed = clip_voxels_mse = clip_voxels
-            # text_embed = self.voxel2clip(voxel)
 
         if exists(image):
             image_embed, _ = self.clip.embed_image(image)
@@ -615,20 +697,10 @@ class BrainDiffusionPrior(DiffusionPrior):
             assert exists(text_encodings), 'text encodings must be present for diffusion prior if specified'
             text_cond = {**text_cond, 'text_encodings': text_encodings}
 
-        # timestep conditioning from ddpm
-
-        batch, device = image_embed.shape[0], image_embed.device
+        batch = image_embed.shape[0]
         times = self.noise_scheduler.sample_random_times(batch)
 
-        # PS: I dont think we need this? also if uncommented this does in-place global variable change
-        # scale image embed (Katherine)
-        # image_embed *= self.image_embed_scale
-
-        # calculate forward loss
-
         loss, pred = self.p_losses(image_embed, times, text_cond=text_cond, *args, **kwargs)
-
-        # undo the scaling so we can directly use it for real mse loss and reconstruction
         return loss, pred
 
 
@@ -638,8 +710,6 @@ class PriorNetwork(nn.Module):
             dim,
             num_timesteps=None,
             num_time_embeds=1,
-            # num_image_embeds = 1,
-            # num_brain_embeds = 1,
             num_tokens=257,
             causal=True,
             learned_query_mode='none',
@@ -706,17 +776,7 @@ class PriorNetwork(nn.Module):
             brain_cond_drop_prob = text_cond_drop_prob
 
 
-        # print(f"\033[92m ==== image_embed {image_embed.shape} \033[0m")
-        # print(f"\033[92m ==== brain_embed {brain_embed.shape} \033[0m")
-
-        # image_embed = image_embed.view(len(image_embed),-1,16*16)
-        # text_embed = text_embed.view(len(text_embed),-1,768)
-        # brain_embed = brain_embed.view(len(brain_embed),-1,16*16)
-        # print(*image_embed.shape)
-        # print(*image_embed.shape, image_embed.device, image_embed.dtype)
-
         batch, _, dim, device, dtype = *image_embed.shape, image_embed.device, image_embed.dtype
-        # num_time_embeds, num_image_embeds, num_brain_embeds = self.num_time_embeds, self.num_image_embeds, self.num_brain_embeds
 
         # classifier free guidance masks
         brain_keep_mask = prob_mask_like((batch,), 1 - brain_cond_drop_prob, device=device)
@@ -727,16 +787,12 @@ class PriorNetwork(nn.Module):
 
         # mask out brain embeddings with null brain embeddings
 
-        # import pdb; pdb.set_trace()
         null_brain_embeds = self.null_brain_embeds.to(brain_embed.dtype)
         brain_embed = torch.where(
             brain_keep_mask,
             brain_embed,
             null_brain_embeds[None]
         )
-
-        # print(f"\033[92m ==== after brain_embed {brain_embed.shape} \033[0m")
-
 
         # mask out image embeddings with null image embeddings
         null_image_embed = self.null_image_embed.to(image_embed.dtype)
@@ -750,7 +806,6 @@ class PriorNetwork(nn.Module):
         # (for classifier free guidance, even though it seems from the paper it was not used in the prior ddpm, as the objective is different)
         # but let's just do it right
         if self.continuous_embedded_time:
-            # if continuous cast to flat, else keep int for indexing embeddings
             diffusion_timesteps = diffusion_timesteps.type(dtype)
         time_embed = self.to_time_embeds(diffusion_timesteps)
 
@@ -834,4 +889,3 @@ class FlaggedCausalTransformer(nn.Module):
 
         out = self.norm(x)
         return self.project_out(out)
-

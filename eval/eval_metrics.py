@@ -3,7 +3,7 @@ import numpy as np
 from torchvision import transforms
 from torchvision.models import alexnet, AlexNet_Weights
 from torchvision.models import inception_v3, Inception_V3_Weights
-from torchvision.models.feature_extraction import create_feature_extractor, get_graph_node_names
+from torchvision.models.feature_extraction import create_feature_extractor
 import clip
 import scipy as sp
 from torchvision.models import efficientnet_b1, EfficientNet_B1_Weights
@@ -39,19 +39,14 @@ def cal_pixcorr(all_recons, all_images):
         transforms.Resize(425, interpolation=transforms.InterpolationMode.BILINEAR),
     ])
 
-    # Flatten images while keeping the batch dimension
     all_images_flattened = preprocess(all_images).reshape(len(all_images), -1).cpu()
     all_recons_flattened = preprocess(all_recons).reshape(len(all_recons), -1).cpu()
-
-    # print(all_images_flattened.shape)
-    # print(all_recons_flattened.shape)
 
     corrsum = 0
     for i in range(len(all_images)):
         if all_recons_flattened[i].max() == 0:
             continue
         corrsum += np.corrcoef(all_images_flattened[i], all_recons_flattened[i])[0][1]
-        # print(f"\033[92m {i+1, np.corrcoef(all_images_flattened[i], all_recons_flattened[i])[0][1]} \033[0m")
     corrmean = corrsum / len(all_images)
     pixcorr = corrmean
     return pixcorr
@@ -66,19 +61,8 @@ def cal_ssim(all_recons, all_images):
         transforms.Resize(425, interpolation=transforms.InterpolationMode.BILINEAR),
     ])
 
-    # print(f"\033[92m all_images {all_images.shape} \033[0m")
-    # print(f"\033[92m all_recons {all_recons.shape} \033[0m")
-
-
-    # convert image to grayscale with rgb2grey
     img_gray = rgb2gray(preprocess(all_images).permute((0, 2, 3, 1)).cpu())
     recon_gray = rgb2gray(preprocess(all_recons).permute((0, 2, 3, 1)).cpu())
-    # print("converted, now calculating ssim...")
-
-    # img_gray = (img_gray - img_gray.min()) / (img_gray.max() - img_gray.min())
-
-    # print(f"\033[92m img_gray {img_gray.shape, img_gray.max(), img_gray.min()} \033[0m")
-    # print(f"\033[92m recon_gray {recon_gray.shape, recon_gray.max(), recon_gray.min()} \033[0m")
 
 
     ssim_score = []
@@ -104,19 +88,13 @@ def cal_alexnet(all_recons, all_images, device="cuda"):
                              std=[0.229, 0.224, 0.225]),
     ])
 
-    # layer = 'early, AlexNet(2)'
-    # print(f"\n---{layer}---")
     all_per_correct = two_way_identification(all_recons.to(device).float(), all_images,
                                              alex_model, preprocess, 'features.4')
     alexnet2 = np.mean(all_per_correct)
-    # print(f"2-way Percent Correct: {alexnet2:.4f}")
 
-    # layer = 'mid, AlexNet(5)'
-    # print(f"\n---{layer}---")
     all_per_correct = two_way_identification(all_recons.to(device).float(), all_images,
                                              alex_model, preprocess, 'features.11')
     alexnet5 = np.mean(all_per_correct)
-    # print(f"2-way Percent Correct: {alexnet5:.4f}")
 
     return alexnet2, alexnet5
 
@@ -139,8 +117,6 @@ def cal_inceptionv3(all_recons, all_images, device="cuda"):
                                              inception_model, preprocess, 'avgpool')
 
     inception_score = np.mean(all_per_correct)
-    # print(f"2-way Percent Correct: {inception:.4f}")
-
     return inception_score
 
 
@@ -156,7 +132,6 @@ def cal_clip(all_recons, all_images, device="cuda"):
     all_per_correct = two_way_identification(all_recons, all_images,
                                              clip_model.encode_image, preprocess, None)  # final layer
     clip_ = np.mean(all_per_correct)
-    # print(f"2-way Percent Correct: {clip_:.4f}")
     return clip_
 
 
@@ -180,8 +155,6 @@ def cal_efficientnet(all_recons, all_images, device="cuda"):
     fake = fake.reshape(len(fake), -1).cpu().numpy()
 
     effnet = np.array([sp.spatial.distance.correlation(gt[i], fake[i]) for i in range(len(gt))]).mean()
-    # print("Distance:", effnet)
-
     return effnet
 
 

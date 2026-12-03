@@ -6,13 +6,13 @@
 
 import torch
 from torch.nn import functional as F
-from typing import List, Tuple, Type
+from typing import Tuple, Type
 
 
 from torch import Tensor, nn
 
 import math
-from einops import rearrange, repeat
+from einops import rearrange
 
 
 class MLPBlock(nn.Module):

@@ -1,0 +1,10 @@
+# Reference Python 3.10 / PyTorch 2.1 environment, not a server environment export.
+torch==2.1.0
+torchvision==0.16.0
+torchaudio==2.1.0
+# PyTorch 2.1 NumPy interop requires NumPy 1.x.
+numpy>=1.23.5,<2
+# OpenCV 4.12+ requires NumPy 2 on Python 3.9+.
+opencv-python<4.12
+# Legacy Accelerate API used by this implementation.
+accelerate==0.24.1

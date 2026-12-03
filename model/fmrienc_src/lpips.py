@@ -36,7 +36,7 @@ class LPIPS(nn.Module):
 
     @classmethod
     def from_pretrained(cls, name="vgg_lpips"):
-        if name is not "vgg_lpips":
+        if name != "vgg_lpips":
             raise NotImplementedError
         model = cls()
         ckpt = get_ckpt_path(name)
@@ -53,9 +53,6 @@ class LPIPS(nn.Module):
             diffs[kk] = (feats0[kk] - feats1[kk]) ** 2
 
         res = [spatial_average(lins[kk].model(diffs[kk]), keepdim=True) for kk in range(len(self.chns))] # [B, 1, H, W] -> [B, 1, 1, 1]
-        # val = res[0]
-        # for l in range(1, len(self.chns)):
-        #     val += res[l]
         return res
 
 class vgg16(nn.Module):
@@ -240,5 +237,4 @@ def get_ckpt_path(name, root, check=False):
         md5 = md5_hash(path)
         assert md5 == MD5_MAP[name], md5
     return path
-
 

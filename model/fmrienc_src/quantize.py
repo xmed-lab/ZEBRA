@@ -64,37 +64,6 @@ class VectorQuantizer(nn.Module):
 
         # get quantized latent vectors
         z_q = torch.matmul(min_encodings, self.embedding.weight).view(z.shape)
-        # .........\end
-
-        # with:
-        # .........\start
-        # min_encoding_indices = torch.argmin(d, dim=1)
-        # z_q = self.embedding(min_encoding_indices)
-        # ......\end......... (TODO)
-
-        '''
-        # compute loss for embedding
-        # TODO:有bug，这里应该交换
-        # loss = torch.mean((z_q - z.detach()) ** 2) + self.beta * torch.mean((z_q.detach() - z) ** 2)
-        # [B,D,H,W]
-        if mask is None:
-            loss = torch.mean((z_q.detach() - z) ** 2) + self.beta * torch.mean((z_q - z.detach()) ** 2)
-        else:
-            mask = F.interpolate(mask, (z.shape[2], z.shape[3]), mode='nearest')
-            mask = mask.repeat(1, z.shape[1], 1, 1)
-            mask_sum = torch.sum(mask, dim=[2, 3]) + self.eps
-            loss_z = (z_q.detach() - z) ** 2
-            loss_zq = (z_q - z.detach()) ** 2
-            loss = torch.mean(torch.sum((loss_z + self.beta * loss_zq) * mask, dim=[2, 3]) / mask_sum)
-        '''
-
-        # preserve gradients直通估计
-        # z_q = z + (z_q - z).detach()
-
-
-        # perplexity
-        # e_mean = torch.mean(min_encodings, dim=0)
-        # perplexity = torch.exp(-torch.sum(e_mean * torch.log(e_mean + 1e-10)))
 
         # reshape back to match original input shape
         z_q = z_q.permute(0, 3, 1, 2).contiguous()
@@ -102,7 +71,6 @@ class VectorQuantizer(nn.Module):
         if fp16:
             z_q = z_q.to(torch.float16)
 
-        # return z_q, (perplexity, min_encodings, min_encoding_indices)   # [B C H W]
         return z_q, (min_encodings, min_encoding_indices)   # [B C H W]
 
     def get_codebook_entry(self, indices, shape):
@@ -308,4 +276,3 @@ class VectorQuantizer3(nn.Module):
             quant = quant.view(shape).permute(0, 3, 1, 2).contiguous() # [N, H, W, C] -> [N, C, H, W]
 
         return quant
-

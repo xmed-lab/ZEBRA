@@ -1,14 +1,9 @@
 import numpy as np
 from torchvision import transforms
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-import PIL
 import random
 import os
-from PIL import Image
-from einops import rearrange
-
 
 def is_interactive():
     import __main__ as main
@@ -26,33 +21,6 @@ def seed_everything(seed=0, cudnn_deterministic=True):
     else:
         ## needs to be False to use conv3D
         print('Note: not using cudnn.deterministic')
-
-def np_to_Image(x):
-    if x.ndim==4:
-        x=x[0]
-    return PIL.Image.fromarray((x.transpose(1, 2, 0)*127.5+128).clip(0,255).astype('uint8'))
-
-def torch_to_Image(x):
-    if x.ndim==4:
-        x=x[0]
-    return transforms.ToPILImage()(x)
-
-def Image_to_torch(x):
-    try:
-        x = (transforms.ToTensor()(x)[:3].unsqueeze(0)-.5)/.5
-    except:
-        x = (transforms.ToTensor()(x[0])[:3].unsqueeze(0)-.5)/.5
-    return x
-
-def torch_to_matplotlib(x,device='cpu'):
-    if torch.mean(x)>10:
-        x = (x.permute(0, 2, 3, 1)).clamp(0, 255).to(torch.uint8)
-    else:
-        x = (x.permute(0, 2, 3, 1) * 255).clamp(0, 255).to(torch.uint8)
-    if device=='cpu':
-        return x[0]
-    else:
-        return x.cpu().numpy()[0]
 
 def batchwise_pearson_correlation(Z, B):
     # Calculate means
@@ -80,19 +48,6 @@ def batchwise_cosine_similarity(Z,B):
     cosine_similarity = ((Z @ B) / (Z_norm @ B_norm)).T
     return cosine_similarity
 
-def prenormed_batchwise_cosine_similarity(Z,B):
-    return (Z @ B.T).T
-
-def cosine_similarity(Z,B,l=0):
-    Z = nn.functional.normalize(Z, p=2, dim=1)
-    B = nn.functional.normalize(B, p=2, dim=1)
-    # if l>0, use distribution normalization
-    # https://twitter.com/YifeiZhou02/status/1716513495087472880
-    Z = Z - l * torch.mean(Z,dim=0)
-    B = B - l * torch.mean(B,dim=0)
-    cosine_similarity = (Z @ B.T).T
-    return cosine_similarity
-
 def topk(similarities,labels,k=5):
     if k > similarities.shape[0]:
         k = similarities.shape[0]
@@ -100,57 +55,6 @@ def topk(similarities,labels,k=5):
     for i in range(k):
         topsum += torch.sum(torch.argsort(similarities,axis=1)[:,-(i+1)] == labels)/len(labels)
     return topsum
-
-def get_non_diagonals(a):
-    a = torch.triu(a,diagonal=1)+torch.tril(a,diagonal=-1)
-    # make diagonals -1
-    a=a.fill_diagonal_(-1)
-    return a
-
-def gather_features(image_features, voxel_features, accelerator):  
-    all_image_features = accelerator.gather(image_features.contiguous())
-    if voxel_features is not None:
-        all_voxel_features = accelerator.gather(voxel_features.contiguous())
-        return all_image_features, all_voxel_features
-    return all_image_features
-
-
-
-def soft_clip_loss(preds, targs, temp=0.125):
-    clip_clip = (targs @ targs.T)/temp
-    brain_clip = (preds @ targs.T)/temp
-    loss1 = -(brain_clip.log_softmax(-1) * clip_clip.softmax(-1)).sum(-1).mean()
-    loss2 = -(brain_clip.T.log_softmax(-1) * clip_clip.softmax(-1)).sum(-1).mean()
-    
-    loss = (loss1 + loss2)/2
-    return loss
-
-def soft_siglip_loss(preds, targs, temp, bias):
-    temp = torch.exp(temp)
-    
-    logits = (preds @ targs.T) * temp + bias
-    # diagonals (aka paired samples) should be >0 and off-diagonals <0
-    labels = (targs @ targs.T) - 1 + (torch.eye(len(targs)).to(targs.dtype).to(targs.device))
-
-    loss1 = -torch.sum(nn.functional.logsigmoid(logits * labels[:len(preds)])) / len(preds)
-    loss2 = -torch.sum(nn.functional.logsigmoid(logits.T * labels[:,:len(preds)])) / len(preds)
-    loss = (loss1 + loss2)/2
-    return loss
-
-def mixco_hard_siglip_loss(preds, targs, temp, bias, perm, betas):
-    temp = torch.exp(temp)
-    
-    probs = torch.diag(betas)
-    probs[torch.arange(preds.shape[0]).to(preds.device), perm] = 1 - betas
-
-    logits = (preds @ targs.T) * temp + bias
-    labels = probs * 2 - 1
-    #labels = torch.eye(len(targs)).to(targs.dtype).to(targs.device) * 2 - 1
-    
-    loss1 = -torch.sum(nn.functional.logsigmoid(logits * labels)) / len(preds)
-    loss2 = -torch.sum(nn.functional.logsigmoid(logits.T * labels)) / len(preds)
-    loss = (loss1 + loss2)/2
-    return loss
 
 def mixco(voxels, beta=0.15, s_thresh=0.5, perm=None, betas=None, select=None):
     if perm is None:
@@ -165,14 +69,6 @@ def mixco(voxels, beta=0.15, s_thresh=0.5, perm=None, betas=None, select=None):
         voxels_shuffle[select] * (1 - betas[select]).reshape(*betas_shape)
     betas[~select] = 1
     return voxels, perm, betas, select
-
-def mixco_clip_target(clip_target, perm, select, betas):
-    clip_target_shuffle = clip_target[perm]
-    clip_target[select] = clip_target[select] * betas[select].reshape(-1, 1) + \
-        clip_target_shuffle[select] * (1 - betas[select]).reshape(-1, 1)
-    return clip_target
-
-
 
 def mixco_nce(preds, targs, temp=0.1, perm=None, betas=None, select=None, distributed=False, 
               accelerator=None, local_rank=None, bidirectional=True):
@@ -196,63 +92,52 @@ def mixco_nce(preds, targs, temp=0.1, perm=None, betas=None, select=None, distri
 
 
 
-def temp_consist_loss(masks):
-    """
-    Args:
-        masks (torch.Tensor): Predicted masks of shape (B, T, C, H, W),
-                             where B is the batch size, T is the number of frames,
-                             C is the number of channels, H and W are the height and width.
-    Returns:
-        loss (torch.Tensor): Temporal consistency loss.
-    """
-    masks = rearrange(masks, '(b f) c h w -> b f c h w', f=6)
-
-    B, F, C, H, W = masks.shape
-    loss = 0.0
-
-    # Compute L1 loss between consecutive frames
-    for t in range(F - 1):
-        loss += torch.mean(torch.abs(masks[:, t] - masks[:, t + 1]))
-
-    # Normalize by the number of frame pairs
-    return loss / (F - 1)
-
-
-class DiceLoss(nn.Module):
-    def __init__(self, smooth=1e-7):
-        super(DiceLoss, self).__init__()
-        self.smooth = smooth
-
-    def forward(self, pred, mask):
-        """
-        pred: [B, 1, H, W]
-        mask: [B, 1, H, W]
-        """
-        assert pred.shape == mask.shape, "pred and mask should have the same shape."
-        p = torch.sigmoid(pred)
-        intersection = torch.sum(p * mask)
-        union = torch.sum(p) + torch.sum(mask)
-        dice_loss = (2.0 * intersection + self.smooth) / (union + self.smooth)
-
-        return 1 - dice_loss
-
-
 def count_params(model):
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print('param counts:\n{:,} total\n{:,} trainable'.format(total, trainable))
     return trainable
     
-def check_loss(loss):
-    if loss.isnan().any():
-        raise ValueError('NaN loss')
+def check_finite_tensors(tensors, context=''):
+    """Fail at the first non-finite tensor with a useful branch label."""
+    for name, tensor in tensors.items():
+        if tensor is None:
+            continue
+        if not torch.isfinite(tensor).all():
+            raise FloatingPointError(f'Non-finite tensor: {context} {name}'.strip())
 
-def cosine_anneal(start, end, steps):
-    return end + (start - end)/2 * (1 + torch.cos(torch.pi*torch.arange(steps)/(steps-1)))
 
-def resize(img, img_size=128):
-    if img.ndim == 3: img = img[None]
-    return nn.functional.interpolate(img, size=(img_size, img_size), mode='nearest')
+def retain_gradients(tensors):
+    """Retain gradients for non-leaf branch tensors used in diagnostics."""
+    retained = {}
+    for name, tensor in tensors.items():
+        if tensor is not None and tensor.requires_grad:
+            tensor.retain_grad()
+            retained[name] = tensor
+    return retained
+
+
+def check_loss(loss, components=None, context='', model=None):
+    check_finite_tensors({'loss': loss}, context=context)
+    if components:
+        check_finite_tensors(components, context=context)
+
+
+def clip_grad_norm_or_raise(parameters, max_norm=1.0, diagnostics=None):
+    """Clip only after checking the unmutated gradients for finite values."""
+    parameters = [p for p in parameters if p.grad is not None]
+    try:
+        return torch.nn.utils.clip_grad_norm_(
+            parameters,
+            max_norm=max_norm,
+            error_if_nonfinite=True,
+        )
+    except RuntimeError as exc:
+        names = []
+        if diagnostics:
+            names.extend(str(k) for k, v in diagnostics.items() if v is not None)
+        suffix = f"; diagnostics={','.join(names)}" if names else ''
+        raise FloatingPointError(f'Non-finite gradient norm{suffix}') from exc
 
 pixcorr_preprocess = transforms.Compose([
     transforms.Resize(425, interpolation=transforms.InterpolationMode.BILINEAR),
@@ -260,35 +145,11 @@ pixcorr_preprocess = transforms.Compose([
 def pixcorr(images,brains,nan=True):
     all_images_flattened = pixcorr_preprocess(images).reshape(len(images), -1)
     all_brain_recons_flattened = pixcorr_preprocess(brains).view(len(brains), -1)
-    if nan:
-        corrmean = torch.nanmean(torch.diag(batchwise_pearson_correlation(all_images_flattened, all_brain_recons_flattened)))
-    else:
-        corrmean = torch.mean(torch.diag(batchwise_pearson_correlation(all_images_flattened, all_brain_recons_flattened)))
+    correlations = torch.diag(batchwise_pearson_correlation(all_images_flattened, all_brain_recons_flattened))
+    if not torch.isfinite(correlations).all():
+        raise FloatingPointError('Non-finite PixCorr input or output')
+    corrmean = torch.mean(correlations)
     return corrmean
-
-def select_annotations(annots, random=True):
-    """
-    There are 5 annotations per image. Select one of them for each image.
-    """
-    for i, b in enumerate(annots):
-        t = ''
-        if random:
-            # select random non-empty annotation
-            while t == '':
-                rand = torch.randint(5, (1,1))[0][0]
-                t = b[rand]
-        else:
-            # select first non-empty annotation
-            for j in range(5):
-                if b[j] != '':
-                    t = b[j]
-                    break
-        if i == 0:
-            txt = np.array(t)
-        else:
-            txt = np.vstack((txt, t))
-    txt = txt.flatten()
-    return txt
 
 from generative_models.sgm.util import append_dims
 def unclip_recon(x, diffusion_engine, vector_suffix,
@@ -296,14 +157,9 @@ def unclip_recon(x, diffusion_engine, vector_suffix,
     assert x.ndim==3
     if x.shape[0]==1:
         x = x[[0]]
-    with torch.no_grad(), torch.cuda.amp.autocast(dtype=torch.float16), diffusion_engine.ema_scope():
-        z = torch.randn(num_samples,4,96,96).to(device) # starting noise, can change to VAE outputs of initial image for img2img
-
-        # clip_img_tokenized = clip_img_embedder(image) 
-        # tokens = clip_img_tokenized
-        token_shape = x.shape
+    with torch.no_grad(), torch.cuda.amp.autocast(dtype=torch.bfloat16), diffusion_engine.ema_scope():
+        z = torch.randn(num_samples,4,96,96).to(device)
         tokens = x
-        # print(f"\033[92m tokens {tokens.shape} \033[0m")
 
         c = {"crossattn": tokens.repeat(num_samples,1,1).to(z.device), "vector": vector_suffix.repeat(num_samples,1).to(z.device)}
 
@@ -331,37 +187,6 @@ def unclip_recon(x, diffusion_engine, vector_suffix,
 
         samples_z = diffusion_engine.sampler(denoiser, noised_z, cond=c, uc=uc)
 
-        # print(f"\033[92m samples_z {samples_z.shape} \033[0m")
         samples_x = diffusion_engine.decode_first_stage(samples_z)
-
-        # print(f"\033[92m samples_x {samples_x.shape} \033[0m")
-
-
         samples = torch.clamp((samples_x*.8+.2), min=0.0, max=1.0)
-        # samples = torch.clamp((samples_x + .5) / 2.0, min=0.0, max=1.0)
         return samples
-
-#  Numpy Utility 
-def iterate_range(start, length, batchsize):
-    batch_count = int(length // batchsize )
-    residual = int(length % batchsize)
-    for i in range(batch_count):
-        yield range(start+i*batchsize, start+(i+1)*batchsize),batchsize
-    if(residual>0):
-        yield range(start+batch_count*batchsize,start+length),residual 
-        
-# Torch fwRF
-def get_value(_x):
-    return np.copy(_x.data.cpu().numpy())
-
-def soft_cont_loss(student_preds, teacher_preds, teacher_aug_preds, temp=0.125):
-    teacher_teacher_aug = (teacher_preds @ teacher_aug_preds.T)/temp
-    teacher_teacher_aug_t = (teacher_aug_preds @ teacher_preds.T)/temp
-    student_teacher_aug = (student_preds @ teacher_aug_preds.T)/temp
-    student_teacher_aug_t = (teacher_aug_preds @ student_preds.T)/temp
-
-    loss1 = -(student_teacher_aug.log_softmax(-1) * teacher_teacher_aug.softmax(-1)).sum(-1).mean()
-    loss2 = -(student_teacher_aug_t.log_softmax(-1) * teacher_teacher_aug_t.softmax(-1)).sum(-1).mean()
-    
-    loss = (loss1 + loss2)/2
-    return loss
